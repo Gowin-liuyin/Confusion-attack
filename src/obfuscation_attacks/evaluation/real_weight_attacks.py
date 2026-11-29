@@ -70,27 +70,62 @@ def _weight_role(name: str) -> str:
     return "tensor"
 
 
+def _side_hidden(public: PublicDeployment, side: str | None = None) -> int:
+    base_hidden = int(getattr(public, "hidden_size", 0) or getattr(public, "hidden", 0) or 0)
+    if not base_hidden:
+        return 0
+    if side in {"clean", "deployment"}:
+        try:
+            table = public.table("plaintext" if side == "clean" else public.arm)
+            return int(table.shape[1])
+        except (AttributeError, CapabilityError, IndexError, TypeError, ValueError):
+            pass
+    return base_hidden
+
+
+def _optional_norm_weight(
+    public: PublicDeployment,
+    name: str,
+    side: str,
+    expected_dim: int,
+) -> np.ndarray | None:
+    try:
+        norm = np.asarray(public.weight_tensor(name, side), dtype=np.float32)
+    except (AttributeError, KeyError, CapabilityError, OSError, ValueError):
+        return None
+    if norm.ndim != 1 or int(norm.shape[0]) != int(expected_dim):
+        return None
+    return norm
+
+
+def _resolve_head_dim(public: PublicDeployment, n_heads: int) -> int | None:
+    explicit = getattr(public, "head_dim", None)
+    if explicit:
+        return int(explicit)
+    clean_hidden = _side_hidden(public, "clean")
+    if clean_hidden and clean_hidden % n_heads == 0:
+        return clean_hidden // n_heads
+    hidden = _side_hidden(public, None)
+    deploy_hidden = _side_hidden(public, "deployment")
+    if hidden and hidden == clean_hidden and hidden % n_heads == 0:
+        return hidden // n_heads
+    if hidden and not deploy_hidden and hidden % n_heads == 0:
+        return hidden // n_heads
+    return None
+
+
 def _weight_shape_problem(public: PublicDeployment, name: str,
-                          shape: Sequence[int]) -> str | None:
+                          shape: Sequence[int], *, side: str | None = None) -> str | None:
     """Return why ``shape`` cannot feed the attack's transpose convention."""
     if len(shape) != 2:
         return f"expected a 2-D weight tensor; got shape {tuple(int(v) for v in shape)}"
     out_features, in_features = int(shape[0]), int(shape[1])
     if out_features <= 0 or in_features <= 0:
         return f"empty weight tensor shape {tuple(int(v) for v in shape)}"
-    hidden = int(
-        getattr(public, "hidden_size", 0) or getattr(public, "hidden", 0) or 0
-    )
+    hidden = _side_hidden(public, side)
     n_heads = max(1, int(getattr(public, "n_heads", 1) or 1))
     n_kv_heads = max(1, int(getattr(public, "n_kv_heads", n_heads) or n_heads))
-    # build_public_view never sets ``head_dim``, so fall back to the frozen
-    # model's config relation head_dim = hidden_size / num_attention_heads
-    # (2048/32 = 64 for llama-3.2-1b); an explicit value still wins.
-    head_dim = getattr(public, "head_dim", None)
-    if not head_dim and hidden:
-        config_heads = max(1, int(getattr(public, "n_heads", 1) or 1))
-        if hidden % config_heads == 0:
-            head_dim = hidden // config_heads
+    head_dim = _resolve_head_dim(public, n_heads)
     role = _weight_role(name)
     if role == "gate":
         # HF stores (intermediate, hidden) and the attack transposes it to
@@ -175,7 +210,7 @@ def weight_layers(public: PublicDeployment, *,
                         f"({type(exc).__name__}: {exc})",
                     ))
                     continue
-                problem = _weight_shape_problem(public, name, tensor.shape)
+                problem = _weight_shape_problem(public, name, tensor.shape, side=side)
                 if problem is not None:
                     reasons.append(
                         ("shape_invalid", f"{side} {name!r} unusable: {problem}")
@@ -183,12 +218,25 @@ def weight_layers(public: PublicDeployment, *,
                     continue
                 per_side[side] = tuple(int(v) for v in tensor.shape)
                 shapes[(role, side)] = per_side[side]
-            if len(per_side) == 2 and per_side["clean"] != per_side["deployment"]:
-                reasons.append((
-                    "side_mismatch",
-                    f"{name!r} shape mismatch: clean {per_side['clean']} vs "
-                    f"deployment {per_side['deployment']}",
-                ))
+            if len(per_side) == 2:
+                clean_hidden = _side_hidden(public, "clean")
+                deploy_hidden = _side_hidden(public, "deployment")
+                if clean_hidden == deploy_hidden:
+                    mismatch = per_side["clean"] != per_side["deployment"]
+                elif role == "gate":
+                    c_out = (per_side["clean"][0] if per_side["clean"][1] == clean_hidden
+                             else per_side["clean"][1])
+                    d_out = (per_side["deployment"][0] if per_side["deployment"][1] == deploy_hidden
+                             else per_side["deployment"][1])
+                    mismatch = c_out != d_out
+                else:
+                    mismatch = per_side["clean"][0] != per_side["deployment"][0]
+                if mismatch:
+                    reasons.append((
+                        "side_mismatch",
+                        f"{name!r} shape mismatch: clean {per_side['clean']} vs "
+                        f"deployment {per_side['deployment']}",
+                    ))
         for side in ("clean", "deployment"):
             q_shape = shapes.get(("q", side))
             k_shape = shapes.get(("k", side))
@@ -317,27 +365,68 @@ def _chunks(n_rows: int, chunk: int | None, features: int, queries: int = 1) -> 
         yield slice(start, min(start + int(chunk), n_rows))
 
 
-def _gate_weight(public: PublicDeployment, layer: int, side: str) -> np.ndarray:
-    """One gate matrix as ``(hidden, intermediate)``, matching the invariant."""
+def _gate_weight_and_norm_flag(public: PublicDeployment, layer: int, side: str) -> tuple[np.ndarray, bool]:
+    """One gate matrix as ``(hidden, intermediate)`` with optional post-norm folding."""
     name = f"model.layers.{int(layer)}.mlp.gate_proj.weight"
     weight = np.asarray(public.weight_tensor(name, side), dtype=np.float32)
     if weight.ndim != 2:
         raise ValueError(f"gate weight {name!r} must be 2-D; got {weight.shape}")
-    hidden = int(getattr(public, "hidden_size", 0) or 0)
+    hidden = _side_hidden(public, side)
     if hidden and weight.shape[1] == hidden:
-        return weight.T  # HF Linear layout (intermediate, hidden)
-    if hidden and weight.shape[0] == hidden:
-        return weight  # already (hidden, intermediate)
-    return weight.T  # hidden size unknown: keep the historical transpose
+        mat = weight.T  # HF Linear layout (intermediate, hidden)
+    elif hidden and weight.shape[0] == hidden:
+        mat = weight  # already (hidden, intermediate)
+    else:
+        mat = weight.T  # hidden size unknown: keep the historical transpose
+    norm = _optional_norm_weight(
+        public,
+        f"model.layers.{int(layer)}.post_attention_layernorm.weight",
+        side,
+        int(mat.shape[0]),
+    )
+    if norm is not None:
+        return mat * norm[:, None], True
+    return mat, False
+
+
+def _gate_weight(public: PublicDeployment, layer: int, side: str) -> np.ndarray:
+    """One gate matrix as ``(hidden, intermediate)``, matching the invariant."""
+    mat, _ = _gate_weight_and_norm_flag(public, layer, side)
+    return mat
+
+
+def _gate_mean_weights_and_flag(
+    public: PublicDeployment,
+    layers: Sequence[int],
+    side: str,
+) -> tuple[np.ndarray, bool]:
+    cols = []
+    any_folded = False
+    for layer in layers:
+        mat, folded = _gate_weight_and_norm_flag(public, layer, side)
+        any_folded = any_folded or folded
+        cols.append(mat.mean(axis=1, dtype=np.float64))
+    return np.stack(cols, axis=1), any_folded
 
 
 def _gate_mean_weights(public: PublicDeployment, layers: Sequence[int],
                        side: str) -> np.ndarray:
     """Reduce each layer before loading the next weight tensor."""
-    return np.stack([
-        _gate_weight(public, layer, side).mean(axis=1, dtype=np.float64)
-        for layer in layers
-    ], axis=1)
+    mean_weights, _ = _gate_mean_weights_and_flag(public, layers, side)
+    return mean_weights
+
+
+def _rms_normalize_columns(table: np.ndarray, matrix: np.ndarray, chunk: int | None) -> np.ndarray:
+    """Divide each invariant column by its full-vocabulary RMS scale."""
+    n_rows = int(table.shape[0])
+    features = int(matrix.shape[1])
+    sum_sq = np.zeros(features, dtype=np.float64)
+    for sl in _chunks(n_rows, chunk, features):
+        vals = table[sl] @ matrix
+        sum_sq += np.sum(np.square(vals, dtype=np.float64), axis=0)
+    rms = np.sqrt(sum_sq / max(1, n_rows))
+    rms = np.where(rms > 1e-12, rms, 1.0)
+    return matrix / rms[None, :]
 
 
 def gate_public_candidates(
@@ -373,8 +462,12 @@ def gate_public_candidates(
     query_side, candidate_side = ("deployment", "clean") if reverse else ("clean", "deployment")
     if np.any(types < 0) or np.any(types >= len(query_table)):
         raise ValueError("query IDs are outside the public query table")
-    clean_inv = query_table[types] @ _gate_mean_weights(public, used_layers, query_side)
-    candidate_gate = _gate_mean_weights(public, used_layers, candidate_side)
+    query_gate, q_folded = _gate_mean_weights_and_flag(public, used_layers, query_side)
+    candidate_gate, c_folded = _gate_mean_weights_and_flag(public, used_layers, candidate_side)
+    if q_folded or c_folded or int(e_clean.shape[1]) != int(e_dep.shape[1]):
+        query_gate = _rms_normalize_columns(query_table, query_gate, chunk)
+        candidate_gate = _rms_normalize_columns(candidate_table, candidate_gate, chunk)
+    clean_inv = query_table[types] @ query_gate
     n_rows = len(candidate_table)
     features = int(clean_inv.shape[1])
     row_iter = (
@@ -400,6 +493,20 @@ def gate_public_candidates(
     }
 
 
+def _attn_proj_weight(public: PublicDeployment, layer: int, group: str, side: str) -> np.ndarray:
+    name = f"model.layers.{int(layer)}.self_attn.{group}.weight"
+    weight = np.asarray(public.weight_tensor(name, side), dtype=np.float32).T
+    norm = _optional_norm_weight(
+        public,
+        f"model.layers.{int(layer)}.input_layernorm.weight",
+        side,
+        int(weight.shape[0]),
+    )
+    if norm is not None:
+        return weight * norm[:, None]
+    return weight
+
+
 def _attn_gram(public: PublicDeployment, layers: Sequence[int], side: str,
                pairing: str, block_size: int,
                chunk: int | None) -> tuple[dict, list, list]:
@@ -421,8 +528,7 @@ def _attn_gram(public: PublicDeployment, layers: Sequence[int], side: str,
     skipped: list[dict] = []
     for layer in layers:
         for group in ("q_proj", "k_proj"):
-            name = f"model.layers.{int(layer)}.self_attn.{group}.weight"
-            weight = np.asarray(public.weight_tensor(name, side), dtype=np.float32).T
+            weight = _attn_proj_weight(public, int(layer), group, side)
             features = int(weight.shape[1])
             accum: dict[tuple, np.ndarray] = {}
             for sl in _chunks(table.shape[0], chunk, features):
@@ -488,8 +594,7 @@ def _attn_invariants_rows(
         heads_for_group = n_kv_heads if group == "k_proj" else n_heads
         cache_key = (int(layer), group)
         if cache_key != previous_group:
-            name = f"model.layers.{int(layer)}.self_attn.{group}.weight"
-            weight = np.asarray(public.weight_tensor(name, side), dtype=np.float32).T
+            weight = _attn_proj_weight(public, int(layer), group, side)
             heads = _head_view(embeddings @ weight, heads_for_group)
             previous_group = cache_key
         head = heads[int(head_index)]

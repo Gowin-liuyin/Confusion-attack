@@ -328,6 +328,7 @@ class PublicDeployment:
     tokenizer_id: str
     n_heads: int = 1
     n_kv_heads: int = 1
+    head_dim: Optional[int] = None
     E_server: Optional[np.ndarray] = None
     E_clean: Optional[np.ndarray] = None
     weight_source: Optional[Any] = None
@@ -546,6 +547,8 @@ def build_public_view(
 
     n_heads = _cfg("num_attention_heads", 1)
     n_kv_heads = _cfg("num_key_value_heads", n_heads)
+    raw_head_dim = config.get("head_dim") if isinstance(config, dict) else getattr(config, "head_dim", None)
+    head_dim = int(raw_head_dim) if raw_head_dim else getattr(deployment, "head_dim", None)
     status_fn = getattr(deployment, "arm_status", None)
     try:
         status = status_fn(arm) if callable(status_fn) else {}
@@ -571,6 +574,7 @@ def build_public_view(
         tokenizer_id=str(tokenizer_id),
         n_heads=n_heads,
         n_kv_heads=n_kv_heads,
+        head_dim=int(head_dim) if head_dim is not None else None,
         E_server=E_server,
         E_clean=E_clean if allow_clean else None,
         weight_source=weight_source,

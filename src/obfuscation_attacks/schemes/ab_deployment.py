@@ -151,19 +151,21 @@ class ABDeployment:
         self.models_loaded = load_models is True
         self.deployment_loaded = load_models is True or load_models == "deployment"
         self.tokenizer = AutoTokenizer.from_pretrained(self.artifact / "model_server", local_files_only=True)
+        def _load_causal_lm(path: Path):
+            try:
+                return AutoModelForCausalLM.from_pretrained(path, local_files_only=True, dtype=self.dtype)
+            except TypeError:
+                return AutoModelForCausalLM.from_pretrained(path, local_files_only=True, torch_dtype=self.dtype)
+
         if self.deployment_loaded:
-            self.model = AutoModelForCausalLM.from_pretrained(
-                self.artifact / "model_server", local_files_only=True, dtype=self.dtype
-            )
+            self.model = _load_causal_lm(self.artifact / "model_server")
             self.model.eval()
             for p in self.model.parameters():
                 p.requires_grad_(False)
         else:
             self.model = None
         if self.models_loaded:
-            self.clean = AutoModelForCausalLM.from_pretrained(
-                self.clean_model_path, local_files_only=True, dtype=self.dtype
-            )
+            self.clean = _load_causal_lm(self.clean_model_path)
             self.clean.eval()
             for p in self.clean.parameters():
                 p.requires_grad_(False)
@@ -185,11 +187,17 @@ class ABDeployment:
             self.vocab_size = int(self.model.config.vocab_size)
             self.hidden = int(self.model.config.hidden_size)
             self.n_layers = int(self.model.config.num_hidden_layers)
+            raw_head_dim = getattr(self.model.config, "head_dim", None)
+            n_heads = max(1, int(getattr(self.model.config, "num_attention_heads", 1)))
+            self.head_dim = int(raw_head_dim) if raw_head_dim else (self.hidden // n_heads)
         else:
             cfg = json.loads((self.artifact / "model_server" / "config.json").read_text())
             self.vocab_size = int(cfg["vocab_size"])
             self.hidden = int(cfg["hidden_size"])
             self.n_layers = int(cfg["num_hidden_layers"])
+            raw_head_dim = cfg.get("head_dim")
+            n_heads = max(1, int(cfg.get("num_attention_heads", 1)))
+            self.head_dim = int(raw_head_dim) if raw_head_dim else (self.hidden // n_heads)
         max_pos = int(self.model.config.max_position_embeddings) if self.deployment_loaded else 131072
         if self.max_len is not None:
             self.max_len = min(self.max_len, max_pos)

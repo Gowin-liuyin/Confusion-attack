@@ -13,8 +13,11 @@ pytest.importorskip("huggingface_hub")
 
 def _module():
     directory = ROOT / "reports" / "sda_fineweb_source_probe_20261109"
+    script = directory / "fetch_candidates.py"
+    if not script.is_file():
+        pytest.skip(f"optional local probe script not present: {script}")
     sys.path.insert(0, str(directory))
-    spec = importlib.util.spec_from_file_location("sda_fineweb_fetch", directory / "fetch_candidates.py")
+    spec = importlib.util.spec_from_file_location("sda_fineweb_fetch", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

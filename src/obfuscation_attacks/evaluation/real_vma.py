@@ -86,7 +86,10 @@ def _score_positions(
     pose: str = "empty",
     bos_id: int | None = None,
 ) -> tuple[list[int], list[np.ndarray]]:
-    observed = np.asarray(wire.hidden_states[public.layers.index(layer)], dtype=np.float32)
+    wire_layers = wire.layers or public.layers
+    if layer not in wire_layers:
+        raise ValueError(f"wire does not carry layer {layer}; available={wire_layers}")
+    observed = np.asarray(wire.hidden_states[wire_layers.index(layer)], dtype=np.float32)
     if observed.ndim == 3:
         observed = observed[0]
     elif observed.ndim == 1:

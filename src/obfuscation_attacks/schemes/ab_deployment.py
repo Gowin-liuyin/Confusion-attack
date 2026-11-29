@@ -184,21 +184,24 @@ class ABDeployment:
         self._encoder = self._build_encoder(cfg)
 
         if self.deployment_loaded:
-            self.vocab_size = int(self.model.config.vocab_size)
-            self.hidden = int(self.model.config.hidden_size)
-            self.n_layers = int(self.model.config.num_hidden_layers)
-            raw_head_dim = getattr(self.model.config, "head_dim", None)
-            n_heads = max(1, int(getattr(self.model.config, "num_attention_heads", 1)))
+            text_cfg = getattr(self.model.config, "text_config", None) or self.model.config
+            self.vocab_size = int(text_cfg.vocab_size)
+            self.hidden = int(text_cfg.hidden_size)
+            self.n_layers = int(text_cfg.num_hidden_layers)
+            raw_head_dim = getattr(text_cfg, "head_dim", None)
+            n_heads = max(1, int(getattr(text_cfg, "num_attention_heads", 1)))
             self.head_dim = int(raw_head_dim) if raw_head_dim else (self.hidden // n_heads)
+            max_pos = int(getattr(text_cfg, "max_position_embeddings", 131072))
         else:
-            cfg = json.loads((self.artifact / "model_server" / "config.json").read_text())
-            self.vocab_size = int(cfg["vocab_size"])
-            self.hidden = int(cfg["hidden_size"])
-            self.n_layers = int(cfg["num_hidden_layers"])
-            raw_head_dim = cfg.get("head_dim")
-            n_heads = max(1, int(cfg.get("num_attention_heads", 1)))
+            cfg_server = json.loads((self.artifact / "model_server" / "config.json").read_text())
+            text_cfg = cfg_server.get("text_config") or cfg_server
+            self.vocab_size = int(text_cfg["vocab_size"])
+            self.hidden = int(text_cfg["hidden_size"])
+            self.n_layers = int(text_cfg["num_hidden_layers"])
+            raw_head_dim = text_cfg.get("head_dim")
+            n_heads = max(1, int(text_cfg.get("num_attention_heads", 1)))
             self.head_dim = int(raw_head_dim) if raw_head_dim else (self.hidden // n_heads)
-        max_pos = int(self.model.config.max_position_embeddings) if self.deployment_loaded else 131072
+            max_pos = int(text_cfg.get("max_position_embeddings", 131072))
         if self.max_len is not None:
             self.max_len = min(self.max_len, max_pos)
 
@@ -225,6 +228,10 @@ class ABDeployment:
     def _build_encoder(self, cfg: dict):
         import torch
         from torch import nn
+
+        arch = str(cfg.get("encryptor_architecture", "mlp_residual_v1"))
+        if arch != "mlp_residual_v1":
+            raise ValueError(f"ABDeployment only supports encryptor_architecture='mlp_residual_v1', got {arch!r}")
 
         class KeyConditionedEncryptor(nn.Module):
             """Mirror of ``ab_runtime.py``'s encoder (mlp_residual_v1)."""

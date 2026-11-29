@@ -85,7 +85,7 @@ def train_sda_transformer(
             layer = torch.nn.TransformerEncoderLayer(
                 d_model=d_model, nhead=n_heads, dim_feedforward=2 * d_model,
                 batch_first=True, dropout=0.0)
-            self.enc = torch.nn.TransformerEncoder(layer, num_layers=n_layers)
+            self.enc = torch.nn.TransformerEncoder(layer, num_layers=n_layers, enable_nested_tensor=False)
             self.head = torch.nn.Linear(d_model, vocab)
 
         def forward(self, x):
